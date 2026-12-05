@@ -1,95 +1,220 @@
-import sys
-import os
-import time
-import re
-import json
 
-import requests
-from urllib.parse import quote as urlencode
+from pathlib import Path
+from astroquery.mast import Observations
+from astropy.table import unique, vstack
+import csv
+import random
 
-from astropy.table import Table
-import numpy as np
+# Output folders
+OUTPUT_DIR = Path("JWST_Dataset")
+TRAIN_DIR = OUTPUT_DIR / "Training"
+TEST_DIR = OUTPUT_DIR / "Testing"
 
-import pprint
-pp = pprint.PrettyPrinter(indent=4)
+TRAIN_DIR.mkdir(parents=True, exist_ok=True)
+TEST_DIR.mkdir(parents=True, exist_ok=True)
 
+# Settings
+MAX_OBSERVATIONS = 100
+MAX_DOWNLOADS = 10
+TEST_PERCENTAGE = 0.30
+RANDOM_SEED = 42
 
-def mast_query(request):
-    """Perform a MAST query.
-    
-        Parameters
-        ----------
-        request (dictionary): The MAST request json object
-        
-        Returns head,content where head is the response HTTP headers, and content is the returned data"""
-    
-    # Base API url
-    request_url='https://mast.stsci.edu/api/v0/invoke'    
-    
-    # Grab Python Version 
-    version = ".".join(map(str, sys.version_info[:3]))
-
-    # Create Http Header Variables
-    headers = {"Content-type": "application/x-www-form-urlencoded",
-               "Accept": "text/plain",
-               "User-agent":"python-requests/"+version}
-
-    # Encoding the request as a json string
-    req_string = json.dumps(request)
-    req_string = urlencode(req_string)
-    
-    # Perform the HTTP request
-    resp = requests.post(request_url, data="request="+req_string, headers=headers)
-    
-    # Pull out the headers and response content
-    head = resp.headers
-    content = resp.content.decode('utf-8')
-
-    return head, content
-
-def set_filters(parameters):
-    return [{"paramName":p, "values":v} for p,v in parameters.items()]
-
-def set_min_max(min, max):
-    return [{'min': min, 'max': max}]
+# Optional target names
+TARGETS = []
 
 
-def main():
+# -----------------------------------
+# Query MAST
+# -----------------------------------
 
-    object_of_interest = 'M101'
+if TARGETS:
+    results = []
 
-    resolver_request = {'service':'Mast.Name.Lookup',
-                        'params':{'input':object_of_interest,
-                                'format':'json'},
-                        }
+    for target in TARGETS:
+        result = Observations.query_criteria(
+            obs_collection="JWST",
+            dataproduct_type="image",
+            calib_level=3,
+            dataRights="PUBLIC",
+            target_name=target
+        )
 
-    headers, resolved_object_string = mast_query(resolver_request)
+        results.append(result)
 
-    resolved_object = json.loads(resolved_object_string)
+    observations = vstack(results) if results else None
 
-    pp.pprint(resolved_object)
+else:
+    observations = Observations.query_criteria(
+        obs_collection="JWST",
+        dataproduct_type="image",
+        calib_level=3,
+        dataRights="PUBLIC"
+    )
 
-    obj_ra = resolved_object['resolvedCoordinate'][0]['ra']
-    obj_dec = resolved_object['resolvedCoordinate'][0]['decl']
+if observations is None or len(observations) == 0:
+    raise RuntimeError("No JWST observations found.")
 
-    mast_request = {'service':'Mast.Caom.Cone',
-                    'params':{'ra':obj_ra,
-                            'dec':obj_dec,
-                            'radius':0.2},
-                    'format':'json',
-                    'pagesize':2000,
-                    'page':1,
-                    'removenullcolumns':True,
-                    'removecache':True}
+print("Observations found:", len(observations))
 
-    headers, mast_data_str = mast_query(mast_request)
+# Limit observations
+if MAX_OBSERVATIONS > 0:
+    observations = observations[:MAX_OBSERVATIONS]
 
-    mast_data = json.loads(mast_data_str)
 
-    print(mast_data.keys())
-    print("Query status:",mast_data['status'])
+# -----------------------------------
+# Split by astronomical target
+# -----------------------------------
 
-    pp.pprint(mast_data['fields'][:5])
+target_names = sorted(set(
+    str(name).strip()
+    for name in observations["target_name"]
+    if str(name).strip() and str(name).strip().lower() != "nan"
+))
 
-if __name__ == "__main__":
-    main()
+if len(target_names) < 2:
+    raise RuntimeError(
+        "At least two distinct targets are needed "
+        "for a target-independent training/testing split."
+    )
+
+random.Random(RANDOM_SEED).shuffle(target_names)
+
+test_target_count = max(
+    1,
+    round(len(target_names) * TEST_PERCENTAGE)
+)
+
+test_targets = set(target_names[:test_target_count])
+train_targets = set(target_names[test_target_count:])
+
+train_observations = observations[
+    [str(name).strip() in train_targets
+     for name in observations["target_name"]]
+]
+
+test_observations = observations[
+    [str(name).strip() in test_targets
+     for name in observations["target_name"]]
+]
+
+print("Training targets:", len(train_targets))
+print("Testing targets:", len(test_targets))
+
+
+# -----------------------------------
+# Retrieve and filter mosaics
+# -----------------------------------
+
+def get_mosaics(obs):
+
+    products = Observations.get_product_list(obs)
+
+    mosaics = products[
+        [
+            str(name).lower().endswith("_i2d.fits")
+            for name in products["productFilename"]
+        ]
+    ]
+
+    return unique(mosaics, keys="dataURI")
+
+
+train_mosaics = get_mosaics(train_observations)
+test_mosaics = get_mosaics(test_observations)
+
+print("Training mosaics found:", len(train_mosaics))
+print("Testing mosaics found:", len(test_mosaics))
+
+
+# -----------------------------------
+# Limit total downloads
+# -----------------------------------
+
+if MAX_DOWNLOADS > 0:
+
+    train_limit = round(MAX_DOWNLOADS * (1 - TEST_PERCENTAGE))
+    test_limit = MAX_DOWNLOADS - train_limit
+
+    train_mosaics = train_mosaics[:train_limit]
+    test_mosaics = test_mosaics[:test_limit]
+
+
+print("Training mosaics selected:", len(train_mosaics))
+print("Testing mosaics selected:", len(test_mosaics))
+
+
+# -----------------------------------
+# Download training data
+# -----------------------------------
+
+if len(train_mosaics) > 0:
+
+    print("\nDownloading training images...")
+
+    train_downloads = Observations.download_products(
+        train_mosaics,
+        download_dir=str(TRAIN_DIR)
+    )
+
+    print(train_downloads)
+
+else:
+    print("No training mosaics found.")
+
+
+# -----------------------------------
+# Download testing data
+# -----------------------------------
+
+if len(test_mosaics) > 0:
+
+    print("\nDownloading testing images...")
+
+    test_downloads = Observations.download_products(
+        test_mosaics,
+        download_dir=str(TEST_DIR)
+    )
+
+    print(test_downloads)
+
+else:
+    print("No testing mosaics found.")
+
+
+# -----------------------------------
+# Save metadata manifest
+# -----------------------------------
+
+with open(
+    OUTPUT_DIR / "manifest.csv",
+    "w",
+    newline="",
+    encoding="utf-8"
+) as file:
+
+    writer = csv.writer(file)
+
+    writer.writerow([
+        "Split",
+        "Target",
+        "Filename",
+        "Data URI"
+    ])
+
+    for split, mosaics in [
+        ("Training", train_mosaics),
+        ("Testing", test_mosaics)
+    ]:
+
+        for product in mosaics:
+
+            writer.writerow([
+                split,
+                product["target_name"] if "target_name" in mosaics.colnames else "",
+                product["productFilename"],
+                product["dataURI"]
+            ])
+
+print("\nDataset download complete.")
+print("Training images:", len(train_mosaics))
+print("Testing images:", len(test_mosaics))
