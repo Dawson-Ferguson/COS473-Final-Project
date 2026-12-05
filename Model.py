@@ -353,6 +353,7 @@ class UNet(nn.Module):
 # 5. TRAINING
 # ==========================================
 
+
 def train(
     data_dir,
     epochs,
@@ -361,11 +362,31 @@ def train(
     resume=False
 ):
 
+    # -----------------------------------
+    # GPU SETUP
+    # -----------------------------------
+
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    print("Using device:", device)
+    print(f"Using device: {device}")
+
+    if device.type == "cuda":
+        print("GPU:", torch.cuda.get_device_name(0))
+        print(
+            "GPU Memory:",
+            round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2),
+            "GB"
+        )
+
+        torch.backends.cudnn.benchmark = True
+
+    # -----------------------------------
+    # MODEL AND DATASET
+    # -----------------------------------
+
+    model = UNet().to(device)
 
     dataset = JWSTDataset(data_dir)
 
@@ -373,10 +394,9 @@ def train(
         dataset,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=0
+        num_workers=0,
+        pin_memory=(device.type == "cuda")
     )
-
-    model = UNet().to(device)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -385,9 +405,17 @@ def train(
 
     loss_function = nn.L1Loss()
 
+    # Mixed precision training for NVIDIA GPUs
+    scaler = torch.cuda.amp.GradScaler(
+        enabled=(device.type == "cuda")
+    )
+
     start_epoch = 0
 
-    # Resume previous training
+    # -----------------------------------
+    # RESUME PREVIOUS TRAINING
+    # -----------------------------------
+
     if resume:
 
         if not Path(model_path).exists():
@@ -397,7 +425,8 @@ def train(
 
         checkpoint = torch.load(
             model_path,
-            map_location=device
+            map_location=device,
+            weights_only=False
         )
 
         if "model_state_dict" in checkpoint:
@@ -412,60 +441,111 @@ def train(
 
             start_epoch = checkpoint["epoch"]
 
-        else:
+            if "scaler_state_dict" in checkpoint:
+                scaler.load_state_dict(
+                    checkpoint["scaler_state_dict"]
+                )
 
+        else:
             model.load_state_dict(checkpoint)
 
-        print(
-            f"Resuming from epoch {start_epoch}"
-        )
+        print(f"Resuming from epoch {start_epoch + 1}")
 
-    # Training loop
+    # -----------------------------------
+    # TRAINING LOOP
+    # -----------------------------------
+
     for epoch in range(start_epoch, epochs):
 
         model.train()
 
-        total_loss = 0
+        total_loss = 0.0
 
-        for inputs, targets in loader:
+        for batch_index, (inputs, targets) in enumerate(loader):
 
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-
-            optimizer.zero_grad()
-
-            outputs = model(inputs)
-
-            loss = loss_function(
-                outputs,
-                targets
+            # Transfer images to GPU
+            inputs = inputs.to(
+                device,
+                non_blocking=True
             )
 
-            loss.backward()
+            targets = targets.to(
+                device,
+                non_blocking=True
+            )
 
-            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+            # Mixed precision forward pass
+            with torch.cuda.amp.autocast(
+                enabled=(device.type == "cuda")
+            ):
+
+                outputs = model(inputs)
+
+                loss = loss_function(
+                    outputs,
+                    targets
+                )
+
+            # Backpropagation with gradient scaling
+            scaler.scale(loss).backward()
+
+            scaler.step(optimizer)
+
+            scaler.update()
 
             total_loss += loss.item()
+
+            # Progress display
+            if (batch_index + 1) % 50 == 0:
+
+                print(
+                    f"Epoch {epoch + 1}/{epochs} | "
+                    f"Batch {batch_index + 1}/{len(loader)} | "
+                    f"Loss: {loss.item():.6f}"
+                )
 
         average_loss = total_loss / len(loader)
 
         print(
-            f"Epoch {epoch + 1}/{epochs} "
-            f"Loss: {average_loss:.6f}"
+            f"\nEpoch {epoch + 1}/{epochs} "
+            f"Average Loss: {average_loss:.6f}"
         )
 
-        # Save checkpoint after every epoch
+        # -----------------------------------
+        # GPU MEMORY REPORT
+        # -----------------------------------
+
+        if device.type == "cuda":
+
+            memory_used = (
+                torch.cuda.max_memory_allocated() / 1024**3
+            )
+
+            print(
+                f"GPU Memory Used: {memory_used:.2f} GB"
+            )
+
+            torch.cuda.reset_peak_memory_stats()
+
+        # -----------------------------------
+        # SAVE CHECKPOINT
+        # -----------------------------------
+
         torch.save(
             {
                 "epoch": epoch + 1,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
+                "scaler_state_dict": scaler.state_dict(),
                 "loss": average_loss
             },
             model_path
         )
 
         print("Checkpoint saved:", model_path)
+        print("-" * 50)
 
     print("Training complete.")
 
