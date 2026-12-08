@@ -1,5 +1,6 @@
 
 import argparse
+import random
 from pathlib import Path
 
 import numpy as np
@@ -12,21 +13,36 @@ from astropy.io import fits
 from scipy.ndimage import convolve, zoom
 
 
+print("RUNNING MODEL FILE:", Path(__file__).resolve())
+
+
 # ==========================================
-# 1. IMAGE LOADING AND NORMALIZATION
+# 1. FITS LOADING AND NORMALIZATION
 # ==========================================
 
 def load_fits(path):
 
-    with fits.open(path) as hdul:
+    with fits.open(path, memmap=False) as hdul:
 
-        hdu = hdul["SCI"] if "SCI" in hdul else None
+        hdu = None
 
-        if hdu is None or hdu.data is None:
+        if "SCI" in hdul:
+            candidate = hdul["SCI"]
+
+            if candidate.data is not None and np.ndim(candidate.data) == 2:
+                hdu = candidate
+
+        if hdu is None:
             hdu = next(
-                h for h in hdul
-                if h.data is not None and np.ndim(h.data) == 2
+                (
+                    h for h in hdul
+                    if h.data is not None and np.ndim(h.data) == 2
+                ),
+                None
             )
+
+        if hdu is None:
+            raise ValueError("No 2D image found.")
 
         image = np.asarray(hdu.data, dtype=np.float32).copy()
         header = hdu.header.copy()
@@ -39,19 +55,13 @@ def normalize(image):
     finite = image[np.isfinite(image)]
 
     if finite.size == 0:
-        raise ValueError("Image contains no valid pixels")
+        raise ValueError("Image contains no valid pixels.")
 
-    median = np.median(finite)
+    median = float(np.median(finite))
+    scale = float(np.std(finite))
 
-    scale = 1.4826 * np.median(
-        np.abs(finite - median)
-    )
-
-    if scale < 1e-8:
-        scale = np.std(finite)
-
-    if scale < 1e-8:
-        scale = 1.0
+    if not np.isfinite(scale) or scale < 1e-8:
+        raise ValueError("Image has zero or invalid variation.")
 
     image = np.nan_to_num(
         image,
@@ -60,14 +70,21 @@ def normalize(image):
         neginf=median
     )
 
-    return (image - median) / scale, median, scale
+    normalized = (image - median) / scale
+
+    return normalized.astype(np.float32), median, scale
 
 
 # ==========================================
-# 2. SYNTHETIC IMAGE DEGRADATION
+# 2. DEGRADATION
 # ==========================================
 
-def degrade_image(image):
+def degrade_image(image, rng=None):
+
+    if rng is None:
+        noise = np.random.normal
+    else:
+        noise = rng.normal
 
     kernel = np.array([
         [1, 2, 1],
@@ -89,11 +106,11 @@ def degrade_image(image):
         order=1
     )
 
-    noisy = small + np.random.normal(
+    noisy = small + noise(
         0,
         0.02,
         small.shape
-    )
+    ).astype(np.float32)
 
     degraded = zoom(
         noisy,
@@ -107,14 +124,11 @@ def degrade_image(image):
 
     if degraded.shape != image.shape:
 
-        pad_height = height - degraded.shape[0]
-        pad_width = width - degraded.shape[1]
-
         degraded = np.pad(
             degraded,
             (
-                (0, max(0, pad_height)),
-                (0, max(0, pad_width))
+                (0, max(0, height - degraded.shape[0])),
+                (0, max(0, width - degraded.shape[1]))
             ),
             mode="edge"
         )
@@ -123,7 +137,7 @@ def degrade_image(image):
 
 
 # ==========================================
-# 3. TRAINING DATASET
+# 3. DATASET
 # ==========================================
 
 class JWSTDataset(Dataset):
@@ -132,12 +146,14 @@ class JWSTDataset(Dataset):
         self,
         data_dir,
         patch_size=256,
-        samples=4000
+        samples=4000,
+        training=True
     ):
 
         self.files = []
         self.patch_size = patch_size
         self.samples = samples
+        self.training = training
 
         for path in Path(data_dir).rglob("*_i2d.fits"):
 
@@ -151,93 +167,80 @@ class JWSTDataset(Dataset):
                     and image.shape[1] >= patch_size
                     and np.isfinite(image).any()
                 ):
-
                     self.files.append(path)
 
             except Exception as e:
-
                 print(f"Skipping {path.name}: {e}")
 
         print(
-            f"Usable training images: {len(self.files)}"
+            f"Usable {'training' if training else 'validation'} images:",
+            len(self.files)
         )
 
         if not self.files:
-            raise ValueError(
-                "No usable FITS images found."
-            )
+            raise ValueError(f"No usable FITS images found in {data_dir}")
 
     def __len__(self):
         return self.samples
 
     def __getitem__(self, index):
 
-        path = np.random.choice(self.files)
+        size = self.patch_size
+
+        # Validation samples must be repeatable.
+        if self.training:
+            rng = np.random.default_rng()
+            path = random.choice(self.files)
+        else:
+            rng = np.random.default_rng(index + 12345)
+            path = self.files[index % len(self.files)]
 
         image, _ = load_fits(path)
 
-        size = self.patch_size
+        image, _, _ = normalize(image)
 
-        y = np.random.randint(
-            0,
-            image.shape[0] - size + 1
-        )
+        if (
+            image.shape[0] < size
+            or image.shape[1] < size
+        ):
+            raise RuntimeError("Image is smaller than the patch size.")
 
-        x = np.random.randint(
-            0,
-            image.shape[1] - size + 1
-        )
+        # Align patch coordinates to the 2x downsampling grid.
+        # This makes training degradation match full-image degradation.
+
+        max_y = (image.shape[0] - size) // 2
+        max_x = (image.shape[1] - size) // 2
+
+        y = 2 * int(rng.integers(0, max_y + 1))
+        x = 2 * int(rng.integers(0, max_x + 1))
 
         target = image[
             y:y + size,
             x:x + size
-        ]
+        ].copy()
 
-        # Replace invalid pixels before augmentation
-        finite = target[np.isfinite(target)]
+        if self.training:
 
-        if finite.size == 0:
-            raise ValueError("Patch contains no valid pixels.")
+            target = np.rot90(
+                target,
+                rng.integers(0, 4)
+            )
 
-        median_value = np.median(finite)
+            if rng.random() > 0.5:
+                target = np.fliplr(target)
 
-        target = np.nan_to_num(
-            target,
-            nan=median_value,
-            posinf=median_value,
-            neginf=median_value
+            target = target.copy()
+
+        degraded = degrade_image(target, rng)
+
+        return (
+            torch.from_numpy(degraded.copy()).float().unsqueeze(0),
+            torch.from_numpy(target.copy()).float().unsqueeze(0)
         )
-
-        # Random rotations and flips
-        target = np.rot90(
-            target,
-            np.random.randint(0, 4)
-        )
-
-        if np.random.rand() > 0.5:
-            target = np.fliplr(target)
-
-        target = target.copy()
-
-        # Normalize clean target
-        target, _, _ = normalize(target)
-
-        # Generate degraded input
-        degraded = degrade_image(target)
-
-        input_tensor = torch.from_numpy(
-            degraded.copy()
-        ).float().unsqueeze(0)
-
-        target_tensor = torch.from_numpy(
-            target.copy()
-        ).float().unsqueeze(0)
-
-        return input_tensor, target_tensor
 
 
 # ==========================================
-# 4. U-NET MODEL
+# 4. U-NET
 # ==========================================
 
 class ConvBlock(nn.Module):
@@ -247,23 +250,9 @@ class ConvBlock(nn.Module):
         super().__init__()
 
         self.block = nn.Sequential(
-
-            nn.Conv2d(
-                in_channels,
-                out_channels,
-                3,
-                padding=1
-            ),
-
+            nn.Conv2d(in_channels, out_channels, 3, padding=1),
             nn.ReLU(inplace=True),
-
-            nn.Conv2d(
-                out_channels,
-                out_channels,
-                3,
-                padding=1
-            ),
-
+            nn.Conv2d(out_channels, out_channels, 3, padding=1),
             nn.ReLU(inplace=True)
         )
 
@@ -293,6 +282,11 @@ class UNet(nn.Module):
 
         self.output = nn.Conv2d(32, 1, 1)
 
+        # Small nonzero initialization allows gradients
+        # to reach the entire network from the beginning.
+        nn.init.normal_(self.output.weight, mean=0.0, std=0.001)
+        nn.init.zeros_(self.output.bias)
+
     def forward(self, x):
 
         e1 = self.enc1(x)
@@ -309,9 +303,7 @@ class UNet(nn.Module):
             align_corners=False
         )
 
-        d4 = self.dec4(
-            torch.cat([d4, e4], dim=1)
-        )
+        d4 = self.dec4(torch.cat([d4, e4], dim=1))
 
         d3 = F.interpolate(
             d4,
@@ -320,9 +312,7 @@ class UNet(nn.Module):
             align_corners=False
         )
 
-        d3 = self.dec3(
-            torch.cat([d3, e3], dim=1)
-        )
+        d3 = self.dec3(torch.cat([d3, e3], dim=1))
 
         d2 = F.interpolate(
             d3,
@@ -331,9 +321,7 @@ class UNet(nn.Module):
             align_corners=False
         )
 
-        d2 = self.dec2(
-            torch.cat([d2, e2], dim=1)
-        )
+        d2 = self.dec2(torch.cat([d2, e2], dim=1))
 
         d1 = F.interpolate(
             d2,
@@ -342,219 +330,273 @@ class UNet(nn.Module):
             align_corners=False
         )
 
-        d1 = self.dec1(
-            torch.cat([d1, e1], dim=1)
-        )
+        d1 = self.dec1(torch.cat([d1, e1], dim=1))
 
         return x + self.output(d1)
 
 
 # ==========================================
-# 5. TRAINING
+# 5. LOSS
 # ==========================================
 
+def reconstruction_loss(prediction, target):
+
+    pixel_loss = F.l1_loss(
+        prediction,
+        target
+    )
+
+    pred_x = prediction[:, :, :, 1:] - prediction[:, :, :, :-1]
+    target_x = target[:, :, :, 1:] - target[:, :, :, :-1]
+
+    pred_y = prediction[:, :, 1:, :] - prediction[:, :, :-1, :]
+    target_y = target[:, :, 1:, :] - target[:, :, :-1, :]
+
+    detail_loss = (
+        F.l1_loss(pred_x, target_x)
+        +
+        F.l1_loss(pred_y, target_y)
+    ) / 2.0
+
+    total_loss = pixel_loss + 0.15 * detail_loss
+
+    return total_loss, pixel_loss.detach(), detail_loss.detach()
+
+
+# ==========================================
+# 6. VALIDATION
+# ==========================================
+
+def validate(model, loader, device):
+
+    model.eval()
+
+    losses = []
+    pixel_losses = []
+    detail_losses = []
+
+    with torch.no_grad():
+
+        for inputs, targets in loader:
+
+            inputs = inputs.to(device)
+            targets = targets.to(device)
+
+            outputs = model(inputs)
+
+            loss, pixel, detail = reconstruction_loss(
+                outputs,
+                targets
+            )
+
+            losses.append(loss.item())
+            pixel_losses.append(pixel.item())
+            detail_losses.append(detail.item())
+
+    return (
+        float(np.mean(losses)),
+        float(np.mean(pixel_losses)),
+        float(np.mean(detail_losses))
+    )
+
+
+# ==========================================
+# 7. TRAINING
+# ==========================================
 
 def train(
     data_dir,
+    val_dir,
     epochs,
     batch_size,
-    model_path,
-    resume=False
+    model_path
 ):
-
-    # -----------------------------------
-    # GPU SETUP
-    # -----------------------------------
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    print(f"Using device: {device}")
+    print("Using device:", device)
 
     if device.type == "cuda":
         print("GPU:", torch.cuda.get_device_name(0))
-        print(
-            "GPU Memory:",
-            round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2),
-            "GB"
-        )
-
         torch.backends.cudnn.benchmark = True
-
-    # -----------------------------------
-    # MODEL AND DATASET
-    # -----------------------------------
 
     model = UNet().to(device)
 
-    dataset = JWSTDataset(data_dir)
+    train_dataset = JWSTDataset(
+        data_dir,
+        samples=4000,
+        training=True
+    )
 
-    loader = DataLoader(
-        dataset,
+    val_dataset = JWSTDataset(
+        val_dir,
+        samples=400,
+        training=False
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=0,
         pin_memory=(device.type == "cuda")
     )
 
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=(device.type == "cuda")
+    )
+
     optimizer = torch.optim.Adam(
         model.parameters(),
-        lr=0.0002
+        lr=0.0001
     )
 
-    loss_function = nn.L1Loss()
-
-    # Mixed precision training for NVIDIA GPUs
-    scaler = torch.cuda.amp.GradScaler(
-        enabled=(device.type == "cuda")
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=2,
+        min_lr=0.000001
     )
 
-    start_epoch = 0
+    best_val_loss = float("inf")
+    patience = 6
+    no_improvement = 0
 
-    # -----------------------------------
-    # RESUME PREVIOUS TRAINING
-    # -----------------------------------
+    model_path = Path(model_path)
 
-    if resume:
+    last_path = model_path.with_name(
+        model_path.stem + "_last" + model_path.suffix
+    )
 
-        if not Path(model_path).exists():
-            raise FileNotFoundError(
-                f"Checkpoint not found: {model_path}"
-            )
-
-        checkpoint = torch.load(
-            model_path,
-            map_location=device,
-            weights_only=False
-        )
-
-        if "model_state_dict" in checkpoint:
-
-            model.load_state_dict(
-                checkpoint["model_state_dict"]
-            )
-
-            optimizer.load_state_dict(
-                checkpoint["optimizer_state_dict"]
-            )
-
-            start_epoch = checkpoint["epoch"]
-
-            if "scaler_state_dict" in checkpoint:
-                scaler.load_state_dict(
-                    checkpoint["scaler_state_dict"]
-                )
-
-        else:
-            model.load_state_dict(checkpoint)
-
-        print(f"Resuming from epoch {start_epoch + 1}")
-
-    # -----------------------------------
-    # TRAINING LOOP
-    # -----------------------------------
-
-    for epoch in range(start_epoch, epochs):
+    for epoch in range(epochs):
 
         model.train()
 
-        total_loss = 0.0
+        train_losses = []
+        pixel_losses = []
+        detail_losses = []
 
-        for batch_index, (inputs, targets) in enumerate(loader):
+        for batch_index, (inputs, targets) in enumerate(train_loader):
 
-            # Transfer images to GPU
-            inputs = inputs.to(
-                device,
-                non_blocking=True
-            )
-
-            targets = targets.to(
-                device,
-                non_blocking=True
-            )
+            inputs = inputs.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
 
-            # Mixed precision forward pass
-            with torch.cuda.amp.autocast(
-                enabled=(device.type == "cuda")
-            ):
+            outputs = model(inputs)
 
-                outputs = model(inputs)
+            loss, pixel, detail = reconstruction_loss(
+                outputs,
+                targets
+            )
 
-                loss = loss_function(
-                    outputs,
-                    targets
-                )
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite training loss.")
 
-            # Backpropagation with gradient scaling
-            scaler.scale(loss).backward()
+            loss.backward()
 
-            scaler.step(optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=1.0
+            )
 
-            scaler.update()
+            optimizer.step()
 
-            total_loss += loss.item()
+            train_losses.append(loss.item())
+            pixel_losses.append(pixel.item())
+            detail_losses.append(detail.item())
 
-            # Progress display
             if (batch_index + 1) % 50 == 0:
 
                 print(
                     f"Epoch {epoch + 1}/{epochs} | "
-                    f"Batch {batch_index + 1}/{len(loader)} | "
+                    f"Batch {batch_index + 1}/{len(train_loader)} | "
                     f"Loss: {loss.item():.6f}"
                 )
 
-        average_loss = total_loss / len(loader)
+        train_loss = float(np.mean(train_losses))
 
-        print(
-            f"\nEpoch {epoch + 1}/{epochs} "
-            f"Average Loss: {average_loss:.6f}"
+        val_loss, val_pixel, val_detail = validate(
+            model,
+            val_loader,
+            device
         )
 
-        # -----------------------------------
-        # GPU MEMORY REPORT
-        # -----------------------------------
+        scheduler.step(val_loss)
 
-        if device.type == "cuda":
+        learning_rate = optimizer.param_groups[0]["lr"]
 
-            memory_used = (
-                torch.cuda.max_memory_allocated() / 1024**3
-            )
+        print("\n" + "=" * 55)
+        print(f"EPOCH {epoch + 1}/{epochs}")
+        print(f"Training loss:       {train_loss:.6f}")
+        print(f"Training pixel loss: {np.mean(pixel_losses):.6f}")
+        print(f"Training detail loss:{np.mean(detail_losses):.6f}")
+        print(f"Validation loss:     {val_loss:.6f}")
+        print(f"Validation pixel:    {val_pixel:.6f}")
+        print(f"Validation detail:   {val_detail:.6f}")
+        print(f"Learning rate:       {learning_rate:.8f}")
+
+        checkpoint = {
+            "epoch": epoch + 1,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "train_loss": train_loss,
+            "val_loss": val_loss
+        }
+
+        torch.save(checkpoint, last_path)
+
+        if val_loss < best_val_loss:
+
+            best_val_loss = val_loss
+            no_improvement = 0
+
+            torch.save(checkpoint, model_path)
+
+            print("New best model saved:", model_path)
+
+        else:
+
+            no_improvement += 1
 
             print(
-                f"GPU Memory Used: {memory_used:.2f} GB"
+                "No validation improvement:",
+                no_improvement,
+                "/",
+                patience
             )
 
-            torch.cuda.reset_peak_memory_stats()
+        print("Best validation loss:", best_val_loss)
+        print("=" * 55)
 
-        # -----------------------------------
-        # SAVE CHECKPOINT
-        # -----------------------------------
+        if no_improvement >= patience:
+            print("\nEarly stopping.")
+            break
 
-        torch.save(
-            {
-                "epoch": epoch + 1,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scaler_state_dict": scaler.state_dict(),
-                "loss": average_loss
-            },
-            model_path
-        )
-
-        print("Checkpoint saved:", model_path)
-        print("-" * 50)
-
-    print("Training complete.")
+    print("\nTraining complete.")
+    print("Best model:", model_path)
+    print("Latest model:", last_path)
+    print("Best validation loss:", best_val_loss)
 
 
 # ==========================================
-# 6. IMAGE ENHANCEMENT
+# 8. ENHANCEMENT
 # ==========================================
 
-def enhance(model_path, input_path, output_path):
+def enhance(
+    model_path,
+    input_path,
+    output_path,
+    tile_size=256,
+    overlap=64
+):
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -564,13 +606,14 @@ def enhance(model_path, input_path, output_path):
 
     checkpoint = torch.load(
         model_path,
-        map_location=device
+        map_location=device,
+        weights_only=False
     )
 
-    if "model_state_dict" in checkpoint:
-        weights = checkpoint["model_state_dict"]
-    else:
-        weights = checkpoint
+    weights = checkpoint.get(
+        "model_state_dict",
+        checkpoint
+    )
 
     model.load_state_dict(weights)
     model.eval()
@@ -580,66 +623,133 @@ def enhance(model_path, input_path, output_path):
     if image.ndim != 2:
         raise ValueError("Input must be a 2D FITS image.")
 
-    height, width = image.shape
+    # The degradation script stores the original clean-image
+    # median and standard deviation in the FITS header.
+    if "NORMMED" not in header or "NORMSCL" not in header:
+        raise ValueError(
+            "Missing NORMMED/NORMSCL in input FITS header. "
+            "Regenerate degraded.fits using the supplied Degraded.py."
+        )
 
-    output = np.zeros_like(image)
+    median = float(header["NORMMED"])
+    scale = float(header["NORMSCL"])
 
-    tile_size = 256
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Invalid normalization scale in FITS header.")
+
+    normalized = np.nan_to_num(
+        image,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
+    ).astype(np.float32)
+
+    height, width = normalized.shape
+
+    if tile_size % 16 != 0:
+        raise ValueError("Tile size must be divisible by 16.")
+
+    if overlap < 0 or overlap >= tile_size:
+        raise ValueError("Invalid overlap.")
+
+    stride = tile_size - overlap
+
+    pad_height = max(0, tile_size - height)
+    pad_width = max(0, tile_size - width)
+
+    padded = np.pad(
+        normalized,
+        ((0, pad_height), (0, pad_width)),
+        mode="reflect" if min(height, width) > 1 else "edge"
+    )
+
+    padded_height, padded_width = padded.shape
+
+    y_positions = list(
+        range(0, max(1, padded_height - tile_size + 1), stride)
+    )
+
+    x_positions = list(
+        range(0, max(1, padded_width - tile_size + 1), stride)
+    )
+
+    if y_positions[-1] != padded_height - tile_size:
+        y_positions.append(padded_height - tile_size)
+
+    if x_positions[-1] != padded_width - tile_size:
+        x_positions.append(padded_width - tile_size)
+
+    output_sum = np.zeros(padded.shape, dtype=np.float32)
+    weight_sum = np.zeros(padded.shape, dtype=np.float32)
+
+    window_1d = np.hanning(tile_size).astype(np.float32)
+    window = np.outer(window_1d, window_1d)
+    window = np.maximum(window, 1e-3)
 
     with torch.no_grad():
 
-        for y in range(0, height, tile_size):
+        for y in y_positions:
 
-            for x in range(0, width, tile_size):
+            for x in x_positions:
 
-                tile = image[
+                tile = padded[
                     y:y + tile_size,
                     x:x + tile_size
                 ]
 
-                tile_height, tile_width = tile.shape
-
-                normalized, median, scale = normalize(tile)
-
-                normalized = np.pad(
-                    normalized,
-                    (
-                        (0, tile_size - tile_height),
-                        (0, tile_size - tile_width)
-                    ),
-                    mode="edge"
-                )
-
                 tensor = torch.from_numpy(
-                    normalized.copy()
+                    tile.copy()
                 ).float().unsqueeze(0).unsqueeze(0).to(device)
 
-                enhanced = model(tensor)
+                prediction = model(tensor)
 
-                enhanced = (
-                    enhanced.squeeze().cpu().numpy()
+                prediction = (
+                    prediction[0, 0]
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)
                 )
 
-                enhanced = enhanced * scale + median
+                output_sum[
+                    y:y + tile_size,
+                    x:x + tile_size
+                ] += prediction * window
 
-                output[
-                    y:y + tile_height,
-                    x:x + tile_width
-                ] = enhanced[:tile_height, :tile_width]
+                weight_sum[
+                    y:y + tile_size,
+                    x:x + tile_size
+                ] += window
+
+    enhanced = output_sum / np.maximum(weight_sum, 1e-8)
+    enhanced = enhanced[:height, :width]
+
+    difference = enhanced - normalized
+
+    print("\nENHANCEMENT DIAGNOSTICS")
+    print("Input standard deviation:", np.std(normalized))
+    print("Output standard deviation:", np.std(enhanced))
+    print("Mean absolute change:", np.mean(np.abs(difference)))
+    print("Median absolute change:", np.median(np.abs(difference)))
+    print("Difference percentiles:",
+          np.percentile(np.abs(difference), [50, 90, 99, 99.9, 100]))
+
+    # Restore the original clean image's pixel scale.
+    enhanced = enhanced * scale + median
+
+    header.pop("NORMMED", None)
+    header.pop("NORMSCL", None)
 
     fits.PrimaryHDU(
-        output,
+        enhanced.astype(np.float32),
         header=header
-    ).writeto(
-        output_path,
-        overwrite=True
-    )
+    ).writeto(output_path, overwrite=True)
 
-    print("Enhanced image saved:", output_path)
+    print("\nEnhanced image saved:", output_path)
+    print("Image dimensions:", image.shape)
 
 
 # ==========================================
-# 7. PROGRAM OPTIONS
+# 9. COMMAND LINE
 # ==========================================
 
 def main():
@@ -653,37 +763,21 @@ def main():
 
     parser.add_argument(
         "--data-dir",
-        default="JWST_Mosaics"
+        default="JWST_Dataset/Training"
     )
 
     parser.add_argument(
-        "--epochs",
-        type=int,
-        default=30
+        "--val-dir",
+        default="JWST_Dataset/Testing"
     )
 
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=8
-    )
-
-    parser.add_argument(
-        "--model",
-        default="jwst_unet.pth"
-    )
-
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--model", default="jwst_unet_v4.pth")
     parser.add_argument("--input")
-
-    parser.add_argument(
-        "--output",
-        default="enhanced.fits"
-    )
-
-    parser.add_argument(
-        "--resume",
-        action="store_true"
-    )
+    parser.add_argument("--output", default="enhanced.fits")
+    parser.add_argument("--tile-size", type=int, default=256)
+    parser.add_argument("--overlap", type=int, default=64)
 
     args = parser.parse_args()
 
@@ -691,23 +785,23 @@ def main():
 
         train(
             args.data_dir,
+            args.val_dir,
             args.epochs,
             args.batch_size,
-            args.model,
-            args.resume
+            args.model
         )
 
-    elif args.mode == "enhance":
+    else:
 
         if not args.input:
-            parser.error(
-                "--input is required for enhancement."
-            )
+            parser.error("--input is required for enhancement.")
 
         enhance(
             args.model,
             args.input,
-            args.output
+            args.output,
+            args.tile_size,
+            args.overlap
         )
 
 
